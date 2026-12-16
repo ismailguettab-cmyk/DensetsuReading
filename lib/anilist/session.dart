@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -9,10 +11,12 @@ class Session extends ChangeNotifier {
   Session(this._prefs) {
     token = _prefs.getString(_tokenKey);
     username = _prefs.getString(_userKey);
+    _loadCache();
   }
 
   static const _tokenKey = 'anilist.token';
   static const _userKey = 'anilist.username';
+  static const _cacheKey = 'anilist.list';
   final SharedPreferences _prefs;
 
   String? token;
@@ -25,6 +29,34 @@ class Session extends ChangeNotifier {
   bool get hasCredentials => token != null || username != null;
   bool get canWrite => token != null;
   AniList get api => AniList(token);
+
+  /// For work nobody is waiting on (recommendations): yields to what is on screen.
+  AniList get backgroundApi => AniList(token, true);
+
+  /// Who the cached list belongs to.
+  String get _owner => token != null ? 'token' : 'user:${username?.toLowerCase()}';
+
+  /// Last known profile and list, shown at once on launch while AniList is asked again.
+  void _loadCache() {
+    if (!hasCredentials) return;
+    final raw = _prefs.getString(_cacheKey);
+    if (raw == null) return;
+    try {
+      final j = jsonDecode(raw) as Map<String, dynamic>;
+      if (j['owner'] != _owner) return;
+      user = AniUser.fromJson(j['user'] as Map<String, dynamic>);
+      entries = [for (final e in j['entries'] as List) AniEntry.fromJson(e as Map<String, dynamic>)];
+    } catch (_) {
+      user = null;
+      entries = const [];
+    }
+  }
+
+  void _saveCache() {
+    final u = user;
+    if (u == null) return;
+    _prefs.setString(_cacheKey, jsonEncode({'owner': _owner, 'user': u.toJson(), 'entries': [for (final e in entries) e.toJson()]}));
+  }
 
   Set<int> get listIds => {for (final e in entries) e.media.id};
 
@@ -40,6 +72,9 @@ class Session extends ChangeNotifier {
   Future<void> signInWithToken(String value) async {
     token = value.trim();
     username = null;
+    // Maybe another account: don't show the previous one's list meanwhile.
+    user = null;
+    entries = const [];
     await _prefs.setString(_tokenKey, token!);
     await _prefs.remove(_userKey);
     await refresh();
@@ -70,6 +105,7 @@ class Session extends ChangeNotifier {
       if (u == null) throw AniListError('user not found', 404);
       user = u;
       entries = await api.mangaList(u.id);
+      _saveCache();
     } catch (e) {
       error = e;
       if (e is AniListError && (e.status == 401 || e.status == 400) && token != null) {
@@ -88,6 +124,7 @@ class Session extends ChangeNotifier {
     entries = const [];
     await _prefs.remove(_tokenKey);
     await _prefs.remove(_userKey);
+    await _prefs.remove(_cacheKey);
     notifyListeners();
   }
 

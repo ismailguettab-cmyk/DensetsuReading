@@ -1,5 +1,9 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
+import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 class AniTag {
@@ -134,6 +138,18 @@ class AniEntry {
   final int score; // 0–100, 0 = not scored
   final int progress;
   final DateTime updated;
+
+  /// Kept on the device, so the app opens on the last known list without waiting for AniList.
+  Map<String, dynamic> toJson() =>
+      {'media': media.toJson(), 'status': status, 'score': score, 'progress': progress, 'updated': updated.millisecondsSinceEpoch};
+
+  factory AniEntry.fromJson(Map<String, dynamic> j) => AniEntry(
+        media: AniMedia.fromJson(j['media'] as Map<String, dynamic>),
+        status: j['status'] as String,
+        score: j['score'] as int? ?? 0,
+        progress: j['progress'] as int? ?? 0,
+        updated: DateTime.fromMillisecondsSinceEpoch(j['updated'] as int? ?? 0),
+      );
 }
 
 class AniUser {
@@ -167,6 +183,17 @@ class AniUser {
       meanScore: (stats['meanScore'] as num?)?.toDouble() ?? 0,
     );
   }
+
+  /// Same shape as the API, so [AniUser.fromJson] reads it back.
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'avatar': {'large': avatar},
+        'bannerImage': banner,
+        'statistics': {
+          'manga': {'count': count, 'chaptersRead': chaptersRead, 'volumesRead': volumesRead, 'meanScore': meanScore},
+        },
+      };
 }
 
 class AniListError implements Exception {
@@ -189,13 +216,94 @@ fragment M on Media {
 
 const _userFields = 'id name avatar { large } bannerImage statistics { manga { count chaptersRead volumesRead meanScore } }';
 
+/// Shares AniList's budget (30 requests/min) between the screens. What the user is looking
+/// at (search, home, a manga page) always goes first; background work (recommendations)
+/// waits for a free slot and never spends the last requests of the minute.
+class _Gate {
+  static const _maxActive = 3;
+  static const _maxBackground = 2;
+  static const _limit = 30;
+  static const _reserve = 10; // kept for the screen in front
+
+  static int _active = 0, _activeBackground = 0;
+  static int _remaining = _limit;
+  static DateTime _resetAt = DateTime.fromMillisecondsSinceEpoch(0);
+  static final _front = Queue<Completer<void>>();
+  static final _back = Queue<Completer<void>>();
+  static Timer? _wake;
+
+  static int get _budget => DateTime.now().isAfter(_resetAt) ? _limit : _remaining;
+
+  static Future<void> enter({required bool background}) {
+    final c = Completer<void>();
+    (background ? _back : _front).add(c);
+    _pump();
+    return c.future;
+  }
+
+  static void leave({required bool background}) {
+    _active--;
+    if (background) _activeBackground--;
+    _pump();
+  }
+
+  /// Reads what AniList says is left of the minute's budget.
+  static void note(http.Response res) {
+    final remaining = int.tryParse(res.headers['x-ratelimit-remaining'] ?? '');
+    if (remaining != null) _remaining = remaining;
+    final reset = int.tryParse(res.headers['x-ratelimit-reset'] ?? '');
+    _resetAt = reset != null ? DateTime.fromMillisecondsSinceEpoch(reset * 1000) : DateTime.now().add(const Duration(seconds: 60));
+  }
+
+  static void limited(Duration wait) {
+    _remaining = 0;
+    _resetAt = DateTime.now().add(wait);
+  }
+
+  static void _pump() {
+    while (_active < _maxActive) {
+      if (_front.isNotEmpty) {
+        _active++;
+        _remaining--;
+        _front.removeFirst().complete();
+      } else if (_back.isNotEmpty && _activeBackground < _maxBackground && _budget > _reserve) {
+        _active++;
+        _activeBackground++;
+        _remaining--;
+        _back.removeFirst().complete();
+      } else {
+        break;
+      }
+    }
+    // Background work held back for budget: try again once the minute is over.
+    if (_back.isNotEmpty && _activeBackground == 0 && _wake == null) {
+      final wait = _resetAt.difference(DateTime.now()) + const Duration(seconds: 1);
+      _wake = Timer(wait < const Duration(seconds: 1) ? const Duration(seconds: 1) : wait, () {
+        _wake = null;
+        _pump();
+      });
+    }
+  }
+}
+
 /// AniList GraphQL API. Rate limit is tight (30 requests/min), so callers batch
-/// with aliases and this client waits out a 429 once before giving up.
+/// with aliases, requests go through [_Gate], and each one has a time limit:
+/// a slow or silent network ends in an error the screen can show, never an endless spinner.
 class AniList {
-  AniList([this.token]);
+  AniList([this.token, this.background = false]);
 
   static const endpoint = 'https://graphql.anilist.co';
+  static final _client = http.Client();
   final String? token;
+
+  /// Background work (recommendations) yields to what is on screen.
+  final bool background;
+
+  static Map<String, dynamic> _parse(Uint8List bytes) => jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+
+  /// Big answers (lists, recommendation pools) are decoded off the UI thread, so screens stay smooth.
+  static Future<Map<String, dynamic>> _decode(Uint8List bytes) =>
+      bytes.length > 48 * 1024 ? compute(_parse, bytes) : Future.value(_parse(bytes));
 
   /// The app's AniList clients (public IDs, "implicit grant": no secret in the app).
   /// One per return address, as AniList allows a single redirect URL per client:
@@ -208,22 +316,53 @@ class AniList {
       'https://anilist.co/api/v2/oauth/authorize?client_id=$clientId&response_type=token';
 
   Future<Map<String, dynamic>> query(String query, [Map<String, dynamic> variables = const {}]) async {
-    for (var attempt = 0; attempt < 2; attempt++) {
-      final res = await http.post(
-        Uri.parse(endpoint),
-        headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'application/json',
-          if (token != null) 'Authorization': 'Bearer $token',
-        },
-        body: jsonEncode({'query': query, 'variables': variables}),
-      );
-      if (res.statusCode == 429 && attempt == 0) {
-        final wait = int.tryParse(res.headers['retry-after'] ?? '') ?? 20;
-        await Future<void>.delayed(Duration(seconds: wait.clamp(1, 60)));
+    final payload = jsonEncode({'query': query, 'variables': variables});
+    for (var attempt = 0;; attempt++) {
+      final last = attempt >= 1;
+      await _Gate.enter(background: background);
+      http.Response res;
+      try {
+        res = await _client
+            .post(
+              Uri.parse(endpoint),
+              headers: {
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+                if (token != null) 'Authorization': 'Bearer $token',
+              },
+              body: payload,
+            )
+            .timeout(Duration(seconds: background ? 40 : 20));
+        _Gate.note(res);
+      } on TimeoutException {
+        if (!last) continue;
+        throw AniListError('timeout');
+      } on http.ClientException catch (e) {
+        if (!last) {
+          await Future<void>.delayed(const Duration(seconds: 2));
+          continue;
+        }
+        throw AniListError(e.message);
+      } finally {
+        _Gate.leave(background: background);
+      }
+      if (res.statusCode == 429) {
+        final wait = Duration(seconds: (int.tryParse(res.headers['retry-after'] ?? '') ?? 30).clamp(1, 60));
+        _Gate.limited(wait);
+        if (last) throw AniListError('rate limited', 429);
+        await Future<void>.delayed(wait);
         continue;
       }
-      final body = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      if (res.statusCode >= 500 && !last) {
+        await Future<void>.delayed(const Duration(seconds: 2));
+        continue;
+      }
+      final Map<String, dynamic> body;
+      try {
+        body = await _decode(res.bodyBytes);
+      } on FormatException {
+        throw AniListError('HTTP ${res.statusCode}', res.statusCode);
+      }
       final errors = body['errors'] as List?;
       if (res.statusCode >= 400 || (errors != null && errors.isNotEmpty && body['data'] == null)) {
         final msg = errors?.isNotEmpty == true ? errors!.first['message'] as String? : null;
@@ -231,7 +370,6 @@ class AniList {
       }
       return (body['data'] as Map<String, dynamic>?) ?? const {};
     }
-    throw AniListError('rate limited', 429);
   }
 
   Future<AniUser> viewer() async => AniUser.fromJson((await query('query { Viewer { $_userFields } }'))['Viewer']);

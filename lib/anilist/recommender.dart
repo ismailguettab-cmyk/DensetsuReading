@@ -332,7 +332,7 @@ class Recommender extends ChangeNotifier {
             'media($base, ${c.filter}, popularity_greater: 150, sort: ${_any(_exploreSorts)}) { ...M } }');
       }
       q.write(' } $mediaFragment');
-      requests.add(_session.api.query(q.toString()));
+      requests.add(_session.backgroundApi.query(q.toString()));
     }
     final results = await Future.wait(requests);
     final pools = <String, List<AniMedia>>{};
@@ -359,7 +359,7 @@ class Recommender extends ChangeNotifier {
     final scores = <int, double>{};
     final media = <int, AniMedia>{};
     if (seeds.isEmpty) return (scores: scores, media: media);
-    final data = await _session.api.query(
+    final data = await _session.backgroundApi.query(
       'query { Page(perPage: 10) { media(id_in: ${jsonEncode(seeds.take(10).toList())}) { id recommendations(perPage: 10, sort: RATING_DESC) '
       '{ nodes { rating mediaRecommendation { ...M } } } } } } $mediaFragment',
     );
@@ -423,7 +423,7 @@ class Recommender extends ChangeNotifier {
     final ids = shonenJumpIds.where((id) => !onList.contains(id)).toList()..shuffle(_rng);
     if (ids.isEmpty) return const [];
     final a = ids.take(50).toList(), b = ids.skip(50).take(50).toList();
-    final data = await _session.api.query(
+    final data = await _session.backgroundApi.query(
       'query { a: Page(perPage: 50) { media(id_in: ${jsonEncode(a)}, isAdult: false) { ...M } } '
       'b: Page(perPage: 50) { media(id_in: ${jsonEncode(b.isEmpty ? a : b)}, isAdult: false) { ...M } } } $mediaFragment',
     );
